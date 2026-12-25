@@ -1,0 +1,3 @@
+cell_id,label,split,patient_id
+slideA:hovernet:0,T_cell,train,patientA
+slideB:hovernet:0,T_cell,test,patientB

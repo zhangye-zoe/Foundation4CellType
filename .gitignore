@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.venv/
+outputs/
+checkpoints/
+*.h5
+*.parquet
+*.joblib
+.pytest_cache/
