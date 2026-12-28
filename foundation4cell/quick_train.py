@@ -426,23 +426,59 @@ def match_nuclei(cv: gpd.GeoDataFrame, xe: gpd.GeoDataFrame, mpp: float,
 
 
 def get_mpp(hest_root: Path, slide_id: str, override=None) -> float:
+    """Read HEST's per-slide calibration before falling back to its CSV index.
+
+    HEST JSON is preferred because OpenSlide's TIFF-derived MPP can disagree
+    with the curated HEST calibration for some slides (TENX191 differs by 10x).
+    """
     if override is not None:
-        return float(override)
+        value = float(override)
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f"Invalid --mpp value: {override}")
+        return value
+
+    json_path = hest_root / "metadata" / f"{slide_id}.json"
+    if json_path.exists():
+        with json_path.open() as handle:
+            metadata = json.load(handle)
+        embedded = pd.to_numeric(metadata.get("pixel_size_um_embedded"), errors="coerce")
+        estimated = pd.to_numeric(metadata.get("pixel_size_um_estimated"), errors="coerce")
+        valid_embedded = pd.notna(embedded) and np.isfinite(embedded) and embedded > 0
+        valid_estimated = pd.notna(estimated) and np.isfinite(estimated) and estimated > 0
+        if valid_embedded and valid_estimated:
+            relative_diff = abs(float(embedded) - float(estimated)) / min(float(embedded), float(estimated))
+            if relative_diff > 0.01:
+                warnings.warn(
+                    f"{slide_id}: HEST embedded and estimated MPP differ by "
+                    f"{relative_diff:.1%}; using pixel_size_um_embedded.",
+                    RuntimeWarning,
+                )
+            return float(embedded)
+        if valid_embedded:
+            return float(embedded)
+        if valid_estimated:
+            return float(estimated)
+
     for name in ["HEST_v1_3_0.csv", "HEST_v1_3_0(1).csv"]:
         path = hest_root / name
         if not path.exists():
             continue
         meta = pd.read_csv(path)
         id_col = _find_column(meta.columns, ["id", "sample_id"])
-        mpp_col = _find_column(meta.columns, ["pixel_size_um_estimated", "pixel_size_um_embedded"])
-        if id_col and mpp_col:
+        embedded_col = _find_column(meta.columns, ["pixel_size_um_embedded"])
+        estimated_col = _find_column(meta.columns, ["pixel_size_um_estimated"])
+        if id_col:
             row = meta.loc[meta[id_col].astype(str).eq(slide_id)]
             if len(row):
-                value = pd.to_numeric(row.iloc[0][mpp_col], errors="coerce")
-                if pd.notna(value) and value > 0:
-                    return float(value)
-    raise ValueError("Could not determine slide MPP from HEST metadata; pass --mpp explicitly.")
-
+                for mpp_col in [embedded_col, estimated_col]:
+                    if mpp_col:
+                        value = pd.to_numeric(row.iloc[0][mpp_col], errors="coerce")
+                        if pd.notna(value) and np.isfinite(value) and value > 0:
+                            return float(value)
+    raise ValueError(
+        f"Could not determine slide MPP for {slide_id} from HEST metadata; "
+        "pass --mpp explicitly."
+    )
 
 def make_spatial_split(df: pd.DataFrame, seed: int = 42) -> np.ndarray:
     """Fallback split for partial embeddings: bottom spatial stripe test, stratified val."""
