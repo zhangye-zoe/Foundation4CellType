@@ -1,54 +1,146 @@
 # Foundation4CellType
 
-A modular baseline for nuclei segmentation and foundation-model-based cell classification in H&E whole-slide images.
+Reproducible cell-level pathology baselines: upstream nuclei segmentation, TRIDENT
+foundation-model embeddings, taxonomy-aware reference labels, clustering and supervised
+classification.
 
-## Installation
+## Install
 
-Use Python 3.10/3.11 and install OpenSlide system libraries and a CUDA-compatible PyTorch build.
+Use the HEST/WSI environment with a CUDA-compatible PyTorch build and OpenSlide.
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Install backends in separate environments if dependencies conflict:
+Install each upstream backend from its original repository and use its released checkpoint:
+HoVer-Net, CellViT, CellViT++, Cellpose and TRIDENT. This repository provides inference
+adapters; it does not reimplement or modify their network architectures.
 
-- [HoVer-Net](https://github.com/vqdang/hover_net): `pip install tiatoolbox==1.6.0`
-- [CellViT](https://github.com/TIO-IKIM/CellViT): follow the original repository setup and WSI patch preprocessing.
-- [CellViT++](https://github.com/TIO-IKIM/CellViT-Inference): `pip install cellvit`
-- [Cellpose](https://github.com/MouseLand/cellpose): `pip install 'cellpose>=3.1,<4' scikit-image`
-- [TRIDENT](https://github.com/mahmoodlab/TRIDENT): follow its installation and model access instructions.
+## 1. Build the breast reference table
 
-## 1. Nuclei segmentation
+The 12 `*_cell_groups.csv` files are read from
+`$HEST_ROOT/single_cell_reference/breast`. The filename section is mapped to TENX191–TENX202.
+Cell IDs are joined exactly (after byte/string normalization) to HEST coordinates. Full-resolution
+H&E pixel coordinates in `st/*.h5ad` are preferred; Xenium cell-polygon centroids are the fallback.
+When both image-coordinate sources are available, their centroids are cross-checked. No row-number
+IDs or nearest-neighbour label transfer are fabricated.
+
+```bash
+HEST_ROOT=/mnt/afs/L202500353/data/HEST
+
+python -m foundation4cell prepare-reference \
+  --root "$HEST_ROOT" \
+  --out outputs/breast_reference \
+  --expected-files 12 \
+  --seed 42
+```
+
+The command writes `annotations.parquet`, per-slide `reference_cells/<slide_id>/cells.parquet`,
+the fixed split assignments, taxonomy/mapping audits, coordinate-match audits and a manifest.
+It stops if any slide has less than 95% coordinate matching or if two H&E coordinate sources
+disagree by more than 50 px; inspect the audit before changing
+`--min-coordinate-match` or `--max-coordinate-disagreement-px`.
+
+The source label, cluster ID, mapping level, state and mapping note are retained. Unmapped,
+mixed and non-cellular annotations are excluded from classification but written to
+`excluded_annotations.parquet`. Broad/inferred mappings remain explicitly flagged. A directly
+annotated parent category is represented as `Parent__unresolved` at the fine level when mapped
+descendant classes are also observed; its coarse label is the root ancestor. This avoids treating
+a parent and its children as parallel classes.
+
+## 2. Extract cell embeddings
+
+Each reference cell is cropped at its H&E full-resolution coordinate. The default field of view
+is 56 µm and the crop is resized to 224 × 224 pixels before the encoder's own transforms.
+
+```bash
+for CELLS in outputs/breast_reference/reference_cells/*/cells.parquet; do
+  SLIDE_ID=$(basename "$(dirname "$CELLS")")
+  SLIDE=$(find "$HEST_ROOT/wsis" -type f \
+    \( -name "${SLIDE_ID}.svs" -o -name "${SLIDE_ID}.tif" \
+       -o -name "${SLIDE_ID}.tiff" -o -name "${SLIDE_ID}.ndpi" \) | head -n 1)
+  test -n "$SLIDE" || { echo "WSI not found for $SLIDE_ID"; exit 1; }
+
+  python -m foundation4cell embed \
+    --slide "$SLIDE" \
+    --cells "$CELLS" \
+    --encoder uni_v2 \
+    --fov 56 \
+    --out "outputs/embeddings/uni_v2/${SLIDE_ID}.h5"
+done
+```
+
+Use other encoder identifiers supported by the installed TRIDENT version (for example,
+`virchow2` or `conch`) and store each encoder in a separate output directory. Checkpoint access
+and upstream preprocessing remain governed by the corresponding original projects.
+
+## 3. Train and evaluate classifiers
+
+All methods use the same `annotations.parquet` split file. Feature files are joined by the
+composite key `(slide_id, cell_id)`, so repeated Xenium barcodes across slides are safe.
+
+```bash
+FEATURES=(outputs/embeddings/uni_v2/*.h5)
+LABELS=outputs/breast_reference/annotations.parquet
+
+python -m foundation4cell train \
+  --features "${FEATURES[@]}" --labels "$LABELS" \
+  --method linear --out outputs/results/uni_v2_linear
+
+python -m foundation4cell train \
+  --features "${FEATURES[@]}" --labels "$LABELS" \
+  --method knn --k 20 --out outputs/results/uni_v2_knn
+
+python -m foundation4cell train \
+  --features "${FEATURES[@]}" --labels "$LABELS" \
+  --method sgd --out outputs/results/uni_v2_sgd
+
+python -m foundation4cell cluster \
+  --features "${FEATURES[@]}" --labels "$LABELS" \
+  --out outputs/results/uni_v2_kmeans
+```
+
+Linear probing uses standardized embeddings and L2 logistic regression; `C` is selected on
+validation from `{0.1, 1, 10}`, then the model is refitted on train+validation. kNN uses cosine
+distance, uniform voting and `k=20` (or the available training-set size if smaller). SGD is kept
+as the original repository's additional linear baseline. K-Means is fit on train+validation and
+evaluated on the held-out test partition; cluster IDs are never interpreted as cell identities.
+
+## 4. Evaluation and split protocol
+
+The default split is created independently within every slide: the bottom 20% by H&E pixel `y`
+(largest `y`) is the spatially disjoint test stripe; the remaining 80% is stratified by fine label
+into 80% train and 20% validation (approximately 64/16/20 overall). The same cell-level split is
+reused for every encoder and classifier. This measures within-section spatial generalization, not
+patient-independent generalization.
+
+Supervised results report ACC, macro-F1, balanced accuracy and macro-AP at both fine and coarse
+levels. Fine-level results additionally report ARI and NMI. Metrics are calculated per organ and
+then averaged with equal organ weights. Test classes absent from training are explicitly listed;
+they count as errors for ACC/mF1/BACC and are excluded from mAP only when the model has no
+probability column for that class. The number of classes used for mAP is reported.
+
+## 5. Nuclei segmentation adapters
 
 ```bash
 python -m foundation4cell segment --backend hovernet --slide slide.svs --out outputs/hovernet
-python -m foundation4cell segment --backend cellvit --slide slide.svs --repo /path/CellViT --weights /path/model.pth --patched-slide /path/preprocessed/slide --out outputs/cellvit
-python -m foundation4cell segment --backend cellvitpp --slide slide.svs --cellvit-model SAM --taxonomy pannuke --out outputs/cellvitpp
+python -m foundation4cell segment --backend cellvit --slide slide.svs \
+  --repo /path/CellViT --weights /path/model.pth \
+  --patched-slide /path/preprocessed/slide --out outputs/cellvit
+python -m foundation4cell segment --backend cellvitpp --slide slide.svs \
+  --cellvit-model SAM --taxonomy pannuke --out outputs/cellvitpp
 python -m foundation4cell segment --backend cellpose --slide slide.svs --out outputs/cellpose
 ```
 
-Existing CellViT/CellViT++ JSON and trusted HoVer-Net DAT can also be imported using `--native-json`. Supply `--native-mpp` for outputs expressed at a non-baseline resolution. Use `--mpp` when slide metadata is missing.
+Each adapter exports `cells.parquet` and `metadata.json` with level-0 coordinates and native
+classes when the upstream model exposes them. Cellpose has no native biological classification
+head. These segmentation outputs are separate from the Xenium-reference crop manifests:
+transferring Xenium labels onto predicted H&E nuclei requires a separately validated spatial
+matching procedure and is not silently assumed here.
 
-Each run exports `cells.parquet` and `metadata.json`: stable cell IDs, level-0 centroids, bounding boxes, nuclear contours, native class IDs/names and confidence (when available), taxonomy and slide resolution. Cellpose has no native biological classification head; its type fields remain null.
+## Reproducibility notes
 
-## 2. Cell embeddings
-
-```bash
-python -m foundation4cell embed --slide slide.svs --cells outputs/hovernet/cells.parquet --encoder uni_v2 --out outputs/uni2.h5
-```
-
-The default crop is 56 × 56 µm centered on each nucleus, resampled to 224 × 224 pixels before the encoder's own transforms. TRIDENT provides model-specific preprocessing and global embeddings (e.g. UNI/UNI2, Virchow2, CONCH). Features and cell IDs are stored in HDF5. This baseline uses per-cell crops, not shared dense tokens.
-
-## 3. Cell typing
-
-```bash
-python -m foundation4cell cluster --features outputs/uni2.h5 --k 10 --out outputs/clusters.csv
-python -m foundation4cell train --features outputs/train.h5 outputs/test.h5 --labels labels.csv --out outputs/probe
-python -m foundation4cell predict --features outputs/uni2.h5 --model outputs/probe/linear.joblib --out outputs/predictions.csv
-```
-
-Clustering returns anonymous cluster IDs. Linear probing requires a CSV with `cell_id,label,split,patient_id`; splits are assigned before training, with no patient or slide overlap. Native predictions are retained separately and are not automatically treated as ground truth. Molecular label matching and hierarchical annotation will be added later.
-
-## Status
-
-Initial implementation; upstream model/checkpoint compatibility and WSI coordinate alignment require validation on real slides. Feature extraction streams batches to disk; clustering and probing currently load embeddings into memory. Research use only.
+The reference manifest records source files, coordinate source, matching coverage, taxonomy
+mapping and random seed. Preserve it with every result. Broad/inferred source mappings are not
+marker-confirmed labels; report them as such and consider a sensitivity analysis excluding
+`mapping_level == "broad_inferred"`.

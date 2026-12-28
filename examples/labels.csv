@@ -1,3 +1,3 @@
-cell_id,label,split,patient_id
-slideA:hovernet:0,T_cell,train,patientA
-slideB:hovernet:0,T_cell,test,patientB
+slide_id,cell_id,organ,split,fine_label,coarse_label
+slideA,barcode_001,Breast,train,T_cell,Immune
+slideA,barcode_002,Breast,test,Macrophage,Immune
