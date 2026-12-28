@@ -35,7 +35,7 @@ def main():
     embed.add_argument("--fov", type=float, default=56.)
     embed.add_argument("--batch-size", type=int, default=32)
     embed.add_argument("--checkpoint-every", type=int, default=16,
-                        help="Number of inference batches per durable resume checkpoint.")
+                       help="Number of inference batches per durable resume checkpoint.")
     embed.add_argument("--device", default="cuda:0")
     embed.add_argument("--allow-relocated-slide", action="store_true")
 
@@ -68,6 +68,13 @@ def main():
     predict.add_argument("--out", required=True)
     predict.add_argument("--model", required=True)
 
+    quick = sub.add_parser(
+        "quick-train",
+        help="Fast CellViT-Xenium polygon matching and UNI-v2 training from completed embedding checkpoints.",
+    )
+    from .quick_train import add_arguments as add_quick_arguments
+    add_quick_arguments(quick)
+
     args = parser.parse_args()
     if args.task == "segment":
         from .segment import run
@@ -77,6 +84,9 @@ def main():
         run(args)
     elif args.task == "prepare-reference":
         from .reference import run
+        run(args)
+    elif args.task == "quick-train":
+        from .quick_train import run
         run(args)
     else:
         from . import classify
