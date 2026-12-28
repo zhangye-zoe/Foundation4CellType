@@ -60,11 +60,40 @@ def _chunk_name(start: int, end: int) -> str:
     return f"chunk_{start:09d}_{end:09d}.npy"
 
 
-def _run_signature(df, slide_path, slide, mx, my, a, checkpoint_every, precision):
+def _encoder_checkpoint_info(encoder_name):
+    """Return a lightweight identity for a locally registered encoder checkpoint."""
+    try:
+        import trident
+        registry_path = (
+            Path(trident.__file__).resolve().parent
+            / "patch_encoder_models"
+            / "local_ckpts.json"
+        )
+        registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        value = registry.get(str(encoder_name))
+        if isinstance(value, dict):
+            value = value.get("path") or value.get("checkpoint")
+        if value:
+            checkpoint = Path(value).expanduser()
+            if checkpoint.is_file():
+                stat = checkpoint.stat()
+                return {
+                    "path": str(checkpoint.resolve()),
+                    "size_bytes": int(stat.st_size),
+                    "mtime_ns": int(stat.st_mtime_ns),
+                }
+    except (OSError, ValueError, TypeError, ImportError):
+        pass
+    return None
+
+
+def _run_signature(df, slide_path, slide, mx, my, a, checkpoint_every, precision, checkpoint_info):
     stat = slide_path.stat()
     coords = np.ascontiguousarray(df[["x", "y"]].to_numpy(dtype="<f8"))
     payload = {
         "schema_version": 1,
+        "pipeline_version": "resumable_npy_shards_v1",
+        "encoder_checkpoint": checkpoint_info,
         "slide_path": str(slide_path),
         "slide_size_bytes": int(stat.st_size),
         "slide_mtime_ns": int(stat.st_mtime_ns),
@@ -174,8 +203,9 @@ def run(a):
         transform = encoder.eval_transforms
         precision = getattr(encoder, "precision", torch.float32)
 
+        checkpoint_info = _encoder_checkpoint_info(a.encoder)
         signature_payload, signature = _run_signature(
-            df, slide_path, slide, mx, my, a, checkpoint_every, precision
+            df, slide_path, slide, mx, my, a, checkpoint_every, precision, checkpoint_info
         )
 
         # Each checkpoint is an atomic .npy shard. If the process is killed
