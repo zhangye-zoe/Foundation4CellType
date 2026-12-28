@@ -58,7 +58,7 @@ for CELLS in outputs/breast_reference/reference_cells/*/cells.parquet; do
   SLIDE_ID=$(basename "$(dirname "$CELLS")")
   SLIDE=$(find "$HEST_ROOT/wsis" -type f \
     \( -name "${SLIDE_ID}.svs" -o -name "${SLIDE_ID}.tif" \
-       -o -name "${SLIDE_ID}.tiff" -o -name "${SLIDE_ID}.ndpi" \) -print -quit)
+       -o -name "${SLIDE_ID}.tiff" -o -name "${SLIDE_ID}.ndpi" \) | head -n 1)
   test -n "$SLIDE" || { echo "WSI not found for $SLIDE_ID"; exit 1; }
 
   python -m foundation4cell embed \
@@ -66,14 +66,12 @@ for CELLS in outputs/breast_reference/reference_cells/*/cells.parquet; do
     --cells "$CELLS" \
     --encoder uni_v2 \
     --fov 56 \
-    ${MPP:+--mpp "$MPP"} \
     --out "outputs/embeddings/uni_v2/${SLIDE_ID}.h5"
 done
 ```
 
-If OpenSlide cannot read MPP from the WSI, pass `--mpp <microns-per-pixel>` to `embed` or set
-`MPP` when running the shell script. Use other encoder identifiers supported by the installed
-TRIDENT version (for example, `virchow2` or `conch`) and store each encoder in a separate output directory. Checkpoint access
+Use other encoder identifiers supported by the installed TRIDENT version (for example,
+`virchow2` or `conch`) and store each encoder in a separate output directory. Checkpoint access
 and upstream preprocessing remain governed by the corresponding original projects.
 
 ## 3. Train and evaluate classifiers

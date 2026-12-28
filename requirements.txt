@@ -1,6 +1,8 @@
 numpy>=1.24,<2
 pandas>=2.0
-pyarrow>=14
+# PyArrow 26 requires NumPy >=2. Keep <26 for compatibility with the
+# NumPy 1.x / PyTorch environment used by this project.
+pyarrow>=14,<26
 Pillow>=10
 openslide-python>=1.3
 h5py>=3.9
