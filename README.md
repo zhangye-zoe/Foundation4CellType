@@ -106,7 +106,48 @@ distance, uniform voting and `k=20` (or the available training-set size if small
 as the original repository's additional linear baseline. K-Means is fit on train+validation and
 evaluated on the held-out test partition; cluster IDs are never interpreted as cell identities.
 
-## 4. Evaluation and split protocol
+## 4. Quick TENX191 pilot while UNI-v2 extraction is running
+
+The quick workflow reads the completed `.npy` shards under
+`<embedding-stem>.checkpoints`; it does not wait for the final HDF5 file and does not interrupt
+the active embedding process. Only atomically completed shards are used. It verifies the saved
+cell-ID and coordinate hashes against the original `cells.parquet` before using row order.
+
+CellViT nuclei and Xenium nucleus polygons are matched with an STRtree, polygon IoU, mutual-best
+matching, an IoU-gap check and a 5 µm centroid-distance limit. The accepted one-to-one pairs are
+joined to the Xenium reference labels and available UNI-v2 features. The workflow trains fine-label
+and five-way coarse-label logistic-regression baselines, selects `C` on validation, evaluates on
+the spatial test split, and compares the five-way CellViT coarse labels on the same matched test
+cells. The Xenium-to-five-way mapping is rule-based; ambiguous source labels are excluded.
+
+Run from the Foundation4CellType project root:
+
+```bash
+HEST_ROOT=/mnt/afs/L202500353/data/HEST
+
+python -m foundation4cell quick-train \
+  --slide-id TENX191 \
+  --cells outputs/breast/reference/reference_cells/TENX191/cells.parquet \
+  --embedding outputs/breast/embeddings/uni_v2/TENX191.h5 \
+  --labels outputs/breast/reference/annotations.parquet \
+  --hest-root "$HEST_ROOT" \
+  --out outputs/breast/results/TENX191_quick
+```
+
+If `TENX191.h5` is not complete yet, the command automatically reads
+`outputs/breast/embeddings/uni_v2/TENX191.checkpoints`. By default it expects
+`cellvit_seg/TENX191_cellvit_seg.parquet`,
+`xenium_seg/TENX191_xenium_nucleus_seg.parquet`, and `wsis/TENX191.tif` under
+`HEST_ROOT`; explicit paths can be supplied with `--cellvit-seg`, `--xenium-seg`, and
+`--wsi`.
+
+Outputs include `matched_nuclei.parquet`, `matched_feature_cells.parquet`,
+`predictions.parquet`, `metrics.json`, model checkpoints, confusion matrices, PCA plots,
+spatial overlays and an `alignment_qc.png` overlay of CellViT/Xenium nucleus boundaries.
+This is a single-section rapid pilot using the currently available feature subset, not a
+patient-independent or multi-slide benchmark.
+
+## 5. Evaluation and split protocol
 
 The default split is created independently within every slide: the bottom 20% by H&E pixel `y`
 (largest `y`) is the spatially disjoint test stripe; the remaining 80% is stratified by fine label
@@ -120,7 +161,7 @@ then averaged with equal organ weights. Test classes absent from training are ex
 they count as errors for ACC/mF1/BACC and are excluded from mAP only when the model has no
 probability column for that class. The number of classes used for mAP is reported.
 
-## 5. Nuclei segmentation adapters
+## 6. Nuclei segmentation adapters
 
 ```bash
 python -m foundation4cell segment --backend hovernet --slide slide.svs --out outputs/hovernet
