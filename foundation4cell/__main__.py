@@ -34,6 +34,8 @@ def main():
     embed.add_argument("--mpp", type=float)
     embed.add_argument("--fov", type=float, default=56.)
     embed.add_argument("--batch-size", type=int, default=32)
+    embed.add_argument("--checkpoint-every", type=int, default=16,
+                        help="Number of inference batches per durable resume checkpoint.")
     embed.add_argument("--device", default="cuda:0")
     embed.add_argument("--allow-relocated-slide", action="store_true")
 
