@@ -7,6 +7,11 @@ ENCODERS="${ENCODERS:-uni_v2}"
 DEVICE="${DEVICE:-cuda:0}"
 BATCH_SIZE="${BATCH_SIZE:-32}"
 FOV="${FOV:-56}"
+MPP="${MPP:-}"
+MPP_ARGS=()
+if [[ -n "$MPP" ]]; then
+  MPP_ARGS=(--mpp "$MPP")
+fi
 
 python -m foundation4cell prepare-reference \
   --root "$HEST_ROOT" \
@@ -33,6 +38,7 @@ for ENCODER in "${ENCODER_LIST[@]}"; do
       --fov "$FOV" \
       --batch-size "$BATCH_SIZE" \
       --device "$DEVICE" \
+      "${MPP_ARGS[@]}" \
       --out "$OUT/embeddings/$ENCODER/${SLIDE_ID}.h5"
   done
 
