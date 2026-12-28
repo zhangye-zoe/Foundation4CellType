@@ -245,7 +245,7 @@ def run(a):
                 for start, end in ranges:
                     shard_path = checkpoint_dir / _chunk_name(start, end)
                     if shard_path.exists():
-                        pbar.update(end - start)
+                        # Already included in tqdm's initial completed-cell count.
                         continue
 
                     pieces = []
@@ -349,7 +349,7 @@ def run(a):
 
         # The final HDF5 is now complete and atomically published. Checkpoints
         # are no longer needed; remove them to avoid keeping a second full copy.
-        shutil.rmtree(checkpoint_dir)
+        shutil.rmtree(checkpoint_dir, ignore_errors=True)
         print(f"Embedding completed: {dest}")
         print(f"Embedding shape: ({n_cells}, {feature_dim})")
     finally:
