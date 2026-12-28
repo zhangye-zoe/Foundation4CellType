@@ -838,6 +838,7 @@ def run(args):
 
 
 def add_arguments(parser):
+    parser.add_argument("--out", required=True, help="Directory for quick-training outputs.")
     parser.add_argument("--slide-id", required=True)
     parser.add_argument("--cells", required=True, help="Original cells.parquet passed to the embedding command.")
     parser.add_argument("--embedding", required=True, help="Final .h5 path; if incomplete/missing, sibling checkpoint shards are used.")
