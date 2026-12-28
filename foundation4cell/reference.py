@@ -376,15 +376,34 @@ def _read_segmentation_coordinates(path: Path):
 
 
 def _deduplicate_coordinates(frame: pd.DataFrame, source: str) -> pd.DataFrame:
-    if frame["cell_id"].duplicated().any():
-        duplicated = frame.loc[frame.cell_id.duplicated(keep=False)]
+    """Keep one coordinate per cell ID without guessing ambiguous locations.
+
+    Exact duplicate coordinates are collapsed. If a cell ID maps to multiple
+    distinct coordinates, all rows for that ID are excluded rather than
+    arbitrarily choosing one or aborting the entire slide.
+    """
+    frame = frame.copy()
+    duplicate_mask = frame["cell_id"].duplicated(keep=False)
+    n_duplicate_ids = int(frame.loc[duplicate_mask, "cell_id"].nunique())
+    bad_ids = []
+
+    if n_duplicate_ids:
+        duplicated = frame.loc[duplicate_mask]
         inconsistent = duplicated.groupby("cell_id")[["x", "y"]].nunique().max(axis=1)
         bad = inconsistent[inconsistent > 1]
-        if len(bad):
-            raise ValueError(
-                f"{source} contains conflicting coordinates for {len(bad)} duplicated cell IDs."
+        bad_ids = bad.index.tolist()
+
+        if bad_ids:
+            warnings.warn(
+                f"{source}: excluding {len(bad_ids)} cell IDs with conflicting "
+                "coordinates; no coordinate was selected arbitrarily."
             )
+            frame = frame.loc[~frame["cell_id"].isin(bad_ids)].copy()
+
         frame = frame.drop_duplicates("cell_id", keep="first")
+
+    frame.attrs["n_duplicate_coordinate_ids"] = n_duplicate_ids
+    frame.attrs["n_conflicting_coordinate_ids_excluded"] = len(bad_ids)
     return frame
 
 
@@ -461,6 +480,12 @@ def _load_slide_coordinates(root: Path, slide_id: str, annotation_ids: set[str])
         "xenium_seg_file": str(seg_path) if seg_path else "",
         "n_coordinate_cells": int(len(chosen)),
         "n_annotation_ids_with_coordinates": int(matched_n),
+        "n_duplicate_coordinate_ids": int(
+            chosen.attrs.get("n_duplicate_coordinate_ids", 0)
+        ),
+        "n_conflicting_coordinate_ids_excluded": int(
+            chosen.attrs.get("n_conflicting_coordinate_ids_excluded", 0)
+        ),
         **crosscheck,
     }
 
