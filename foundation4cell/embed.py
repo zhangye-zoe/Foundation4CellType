@@ -344,14 +344,28 @@ def _run(a):
                    for start,end in pending for b in range(start,end,a.batch_size)]
         dataset = CellCropDataset(slide_path,coords,mx,my,a.fov,transform)
         pin = str(a.device).startswith("cuda") and not a.no_pin_memory
-        kwargs = dict(dataset=dataset,batch_sampler=batches,num_workers=a.num_workers,pin_memory=pin)
-        if a.num_workers:
+        workers = a.num_workers
+        # Containers often have a 64 MiB /dev/shm limit. Estimate using the
+        # actual encoder transform output; this is a conservative guard, not
+        # a guarantee about all PyTorch shared-memory allocations.
+        if workers and batches and Path("/dev/shm").is_dir():
+            _, example = dataset[batches[0][0]]
+            dataset.close()
+            batch_bytes = example.nelement()*example.element_size()*a.batch_size
+            del example
+            available = shutil.disk_usage("/dev/shm").free
+            max_workers = max(0, int((available*.8/max(batch_bytes,1)-2)/a.prefetch_factor))
+            if max_workers < workers:
+                workers = max_workers
+                print(f"[WARN] /dev/shm={available/2**20:.0f} MiB free; reducing workers from {a.num_workers} to {workers}. Increase container shared memory for parallel loading.")
+        kwargs = dict(dataset=dataset,batch_sampler=batches,num_workers=workers,pin_memory=pin)
+        if workers:
             kwargs.update(multiprocessing_context="spawn",prefetch_factor=a.prefetch_factor)
         loader = DataLoader(**kwargs)
         iterator = iter(loader) if batches else iter(())
         data_wait = infer_time = save_time = 0.
         newly_processed = 0
-        print(f"[LOADER] workers={a.num_workers}, batch={a.batch_size}, pin_memory={pin}, pending={n_cells-completed_cells:,}")
+        print(f"[LOADER] workers={workers}, batch={a.batch_size}, pin_memory={pin}, pending={n_cells-completed_cells:,}")
         with tqdm(
             total=n_cells,
             initial=completed_cells,
