@@ -4,6 +4,37 @@ Reproducible cell-level pathology baselines: upstream nuclei segmentation, TRIDE
 foundation-model embeddings, taxonomy-aware reference labels, clustering and supervised
 classification.
 
+## Multi-organ dataset preparation (v2)
+
+Start with a fresh output directory. The inventory uses the locally available HEST
+metadata to identify breast, colon/colorectal and lung Xenium slides; unsupported
+organ spellings, other technologies and missing files remain visible in the full audit.
+
+```bash
+export HEST_ROOT=/path/to/HEST
+python -m foundation4cell.dataset scan --root "$HEST_ROOT" --out outputs
+# Review outputs/dataset/slide_manifest.csv and reference_source_inventory.csv.
+python -m foundation4cell.dataset prepare --root "$HEST_ROOT" --out outputs
+# Prepare one slide instead: append --slide-id TENX191
+ORGAN=breast SLIDE_ID=TENX191 QC_ONLY=1 bash scripts/run_dataset_embed.sh
+# After inspecting QC:
+ORGAN=breast SLIDE_ID=TENX191 SKIP_QC=1 bash scripts/run_dataset_embed.sh
+```
+
+Geometry is prepared independently of biological annotations. It uses ST cell IDs
+and coordinates to validate identity, whole-slide nucleus matching, and CellViT
+nucleus centers for crops. No artificial cell type is assigned. Per-organ outputs
+separate `geometry/`, `crop_centers/`, `embeddings/`, `reference/` and
+`results/`. The existing breast-only `prepare-reference` may be run separately
+into `outputs/breast/reference`; colon and lung annotation sources require
+explicit verified slide mappings and organ-specific label mappings before supervised
+training. A successful geometry preparation does not imply labels exist. The
+current matching QC tool calls the source coordinate table a reference manifest;
+in v2 this means geometry/identity coverage, not biological label coverage.
+The v2 manifests contain matched ST-associated nuclei, not all CellViT detections.
+Retain the output status CSV and inspect failed or blocked slides. No raw HEST
+files are modified.
+
 ## Install
 
 Use the HEST/WSI environment with a CUDA-compatible PyTorch build and OpenSlide.
