@@ -123,12 +123,21 @@ def load_features(embedding_path: Path, cells: pd.DataFrame, checkpoint_dir: Pat
                 if missing:
                     raise ValueError(f"Final embedding file is missing {len(missing)} cells from cells.parquet.")
                 order = np.asarray([row_map[v] for v in cells.cell_id], dtype=np.int64)
-                features = np.asarray(h5["features"][order], dtype=np.float32)
+                sort_idx = np.argsort(order)
+                sorted_rows = order[sort_idx]
+                inverse = np.argsort(sort_idx)
+                if "coords" not in h5 or not np.allclose(
+                    np.asarray(h5["coords"][sorted_rows])[inverse],cells[["x","y"]].to_numpy(float),rtol=0,atol=1e-8):
+                    raise ValueError("Embedding coordinates do not match crop manifest.")
+                features = np.asarray(h5["features"][sorted_rows], dtype=np.float32)[inverse]
                 signature = {
                     "encoder": str(h5.attrs.get("encoder", "unknown")),
                     "fov_um": float(h5.attrs.get("fov_um", np.nan)),
                     "feature_dim": int(features.shape[1]),
                     "source": "complete_hdf5",
+                    "mpp_x": float(h5.attrs.get("mpp_x", np.nan)),
+                    "mpp_y": float(h5.attrs.get("mpp_y", np.nan)),
+                    "center_source": str(h5.attrs.get("center_source", "legacy")),
                     "n_feature_cells": int(len(features)),
                 }
                 print(f"[FEATURES] Loaded complete HDF5: {features.shape}")
@@ -191,6 +200,9 @@ def load_features(embedding_path: Path, cells: pd.DataFrame, checkpoint_dir: Pat
         "fov_um": float(payload.get("fov_um", np.nan)),
         "feature_dim": int(features.shape[1]),
         "source": "checkpoint_shards",
+        "mpp_x": float(payload.get("mpp_x", np.nan)),
+        "mpp_y": float(payload.get("mpp_y", np.nan)),
+        "center_source": str(payload.get("center_source", "legacy")),
         "checkpoint_dir": str(checkpoint_dir),
         "n_feature_cells": int(cursor),
         "n_source_cells": int(len(cells)),
@@ -753,6 +765,11 @@ def run(args):
         if not path.is_file():
             raise FileNotFoundError(f"Segmentation file not found: {path}")
     mpp = get_mpp(hest_root, slide_id, args.mpp)
+    recorded = [feature_signature.get("mpp_x",np.nan),feature_signature.get("mpp_y",np.nan)]
+    if not np.allclose(recorded,[mpp,mpp],rtol=.05,atol=0):
+        if not args.allow_uncalibrated_features:
+            raise ValueError(f"Embedding MPP {recorded} disagrees with HEST MPP {mpp}; re-extract calibrated features. Historical-only override: --allow-uncalibrated-features")
+        warnings.warn("Historical uncalibrated embeddings explicitly enabled; not a calibrated cell-scale experiment.")
     print(f"[INPUT] slide={slide_id}; MPP={mpp:.6f}; available features={n_features:,}; dim={features.shape[1]}")
 
     cv = load_cellvit(cellvit_path)
@@ -885,6 +902,7 @@ def add_arguments(parser):
     parser.add_argument("--xenium-seg", help="Defaults to HEST_ROOT/xenium_seg/<slide>_xenium_nucleus_seg.parquet.")
     parser.add_argument("--wsi", help="Defaults to HEST_ROOT/wsis/<slide>.tif.")
     parser.add_argument("--mpp", type=float)
+    parser.add_argument("--allow-uncalibrated-features", action="store_true", help="Historical experiments only.")
     parser.add_argument("--min-iou", type=float, default=0.20)
     parser.add_argument("--min-gap", type=float, default=0.05)
     parser.add_argument("--max-dist-um", type=float, default=5.0)

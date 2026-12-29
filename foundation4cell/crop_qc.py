@@ -14,7 +14,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
-from .io import load_cells, open_slide, read_rgb, crop_bounds, crop_cell_raw, resize_cell
+from .io import load_cells, open_slide, read_rgb, crop_bounds, crop_cell_raw, resize_cell, resolve_slide_mpp
 
 
 def embedding_info(path, cells):
@@ -72,32 +72,10 @@ def embedding_info(path, cells):
 
 
 def calibration(args, slide, sid):
-    # Do not silently use TIFF-derived MPP for HEST.
-    root = Path(args.hest_root) if args.hest_root else Path(args.slide).parent.parent
-    path = root / "metadata" / f"{sid}.json"
-    meta = json.loads(path.read_text()) if path.is_file() else {}
-    for key in ("fullres_px_width", "fullres_px_height"):
-        if key in meta:
-            axis = 0 if key.endswith("width") else 1
-            if int(meta[key]) != slide.dimensions[axis]:
-                raise ValueError(f"HEST metadata dimensions disagree with WSI: {key}")
-    if args.mpp is not None:
-        mpp, source = float(args.mpp), "explicit"
-    else:
-        mpp, source = None, None
-        for key in ("pixel_size_um_embedded", "pixel_size_um_estimated"):
-            try:
-                val = float(meta.get(key))
-            except (TypeError, ValueError):
-                continue
-            if np.isfinite(val) and val > 0:
-                mpp, source = val, str(path) + ":" + key
-                break
-        if mpp is None:
-            raise ValueError("Supply --mpp or a valid HEST metadata JSON via --hest-root.")
-    if not np.isfinite(mpp) or mpp <= 0:
-        raise ValueError("Invalid calibrated MPP.")
-    return mpp, source
+    mx, my, source = resolve_slide_mpp(slide,args.slide,sid,args.hest_root,args.mpp)
+    if not np.isclose(mx,my):
+        raise ValueError("ROI QC requires isotropic MPP; verify calibration.")
+    return mx, source
 
 
 def select_rois(cells, roi_px, n_rois, per_roi, centers, seed):
@@ -167,7 +145,7 @@ def draw_polygon(ax, geom, color):
             ax.plot(xy[:, 0], xy[:, 1], color=color, linewidth=1.3)
 
 
-def render_mode(slide, rois, out, name, mx, my, fov, size, roi_px, calibrated_mpp, polygons):
+def render_mode(slide, rois, out, name, mx, my, fov, size, roi_px, calibrated_mpp, polygons, cv_polygons=None):
     mode = out / name
     mode.mkdir(parents=True, exist_ok=True)
     records, regions = [], []
@@ -227,6 +205,8 @@ def render_mode(slide, rois, out, name, mx, my, fov, size, roi_px, calibrated_mp
                     bbox=dict(facecolor=color, edgecolor="none", pad=1))
             geom = polygons.get(cell_id)
             draw_polygon(ax, geom, "#00E5FF")
+            cv_geom = (cv_polygons or {}).get(getattr(row, "cellvit_id", None))
+            draw_polygon(ax, cv_geom, "#FFD54F")
             distance = None
             contains = None
             if geom is not None:
@@ -251,6 +231,7 @@ def render_mode(slide, rois, out, name, mx, my, fov, size, roi_px, calibrated_mp
                 "actual_height_um_calibrated": (bottom-top)*calibrated_mpp,
                 "outside_slide": left<0 or top<0 or right>W or bottom>H,
                 "xenium_polygon_found": geom is not None,
+                "cellvit_polygon_found": cv_geom is not None,
                 "center_inside_xenium_nucleus": contains,
                 "center_to_nucleus_centroid_um": distance,
                 "raw_png": str(raw_path.relative_to(out)),
@@ -265,7 +246,8 @@ def render_mode(slide, rois, out, name, mx, my, fov, size, roi_px, calibrated_mp
                 fontsize=9,bbox=dict(facecolor="black",alpha=.65,pad=1))
         ax.set_xlim(x0,x1); ax.set_ylim(y1,y0); ax.set_aspect("equal"); ax.axis("off")
         ax.set_title(f"{name} | ROI {ri:02d} | crop boxes + centers"
-                     + (" + Xenium nuclei (cyan)" if polygons else ""), fontsize=12)
+                     + (" + Xenium nuclei (cyan)" if polygons else "")
+                     + (" + CellViT nuclei (yellow)" if cv_polygons else ""), fontsize=12)
         fig.tight_layout()
         fig.savefig(folder / "roi_overlay.png", dpi=180, bbox_inches="tight")
         plt.close(fig)
@@ -288,6 +270,7 @@ def main():
     p.add_argument("--fov", type=float, help="Physical crop FOV (defaults to old embedding FOV or 56 µm).")
     p.add_argument("--embedding", help="Existing H5 or its expected path; read durable checkpoints if needed.")
     p.add_argument("--xenium-seg", help="Optional Xenium nucleus GeoParquet to verify centers by exact ID.")
+    p.add_argument("--cellvit-seg", help="CellViT nucleus GeoParquet; requires cellvit_id in crop manifest.")
     p.add_argument("--n-rois", type=int, default=3)
     p.add_argument("--roi-um", type=float, default=400)
     p.add_argument("--cells-per-roi", type=int, default=8)
@@ -295,8 +278,12 @@ def main():
                    help="Manually specify a level-0 pixel center; repeat for multiple ROIs.")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
+    run(args)
+
+
+def run(args):
     if args.n_rois < 1 or args.cells_per_roi < 1 or not np.isfinite(args.roi_um) or args.roi_um <= 0:
-        p.error("Positive ROI count, size and cells-per-ROI required.")
+        raise ValueError("Positive ROI count, size and cells-per-ROI required.")
     cells = load_cells(args.cells).reset_index(drop=True)
     if cells.empty or cells.slide_id.nunique() != 1:
         raise ValueError("Supply exactly one slide's nonempty cell manifest.")
@@ -326,6 +313,16 @@ def main():
         rois = select_rois(cells, roi_px, args.n_rois, args.cells_per_roi, args.roi_center, args.seed)
         selected = set(str(v) for _, sub in rois for v in sub.cell_id)
         polygons = polygons_for_cells(args.xenium_seg, all_ids, selected) if args.xenium_seg else {}
+        cv_polygons = {}
+        if getattr(args,"cellvit_seg",None):
+            if "cellvit_id" not in cells:
+                raise ValueError("CellViT QC requires cellvit_id from the crop-center manifest.")
+            from .quick_train import load_cellvit
+            cv = load_cellvit(Path(args.cellvit_seg))
+            selected_cv = set(v for _,sub in rois for v in sub.cellvit_id)
+            cv = cv.loc[cv.cellvit_id.isin(selected_cv)]
+            cv_polygons = dict(zip(cv.cellvit_id,cv.geometry))
+            print(f"[CELLVIT QC] {len(cv_polygons)}/{len(selected_cv)} polygons found")
         print(f"[INPUT] {sid} | eligible cells={len(cells):,} | calibrated MPP={mpp:.9f} | FOV={fov} µm")
         modes = [("calibrated", mpp, mpp, fov, size)]
         if info:
@@ -338,7 +335,7 @@ def main():
                 modes.append(("historical",mx,my,old_fov,size))
         records, regions = [], []
         for mode,mx,my,ff,ss in modes:
-            rr, rg = render_mode(slide,rois,out,mode,mx,my,ff,ss,roi_px,mpp,polygons)
+            rr, rg = render_mode(slide,rois,out,mode,mx,my,ff,ss,roi_px,mpp,polygons,cv_polygons)
             records.extend(rr); regions.extend(rg)
         pd.DataFrame(records).to_csv(out/"crop_boxes.csv",index=False)
         pd.DataFrame(regions).to_csv(out/"roi_boxes.csv",index=False)
@@ -362,6 +359,7 @@ def main():
                       openslide_mpp_y=slide.properties.get("openslide.mpp-y"),
                       historical_settings={k:info.get(k) for k in ("mpp_x","mpp_y","fov_um","crop_pixels")} if info else None,
                       modes=[v[0] for v in modes],
+                      center_source=str(cells.center_source.iloc[0]) if "center_source" in cells else "reference_coordinates",
                       coordinate_system="H&E level-0 pixels; right/bottom exclusive",
                       note="Nucleus containment is diagnostic only; reference crops may be centered on whole-cell centroids.")
         (out/"qc_summary.json").write_text(json.dumps(report,indent=2))

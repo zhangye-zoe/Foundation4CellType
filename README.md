@@ -100,6 +100,41 @@ folder if the recorded MPP/FOV differs from the calibrated settings. Optional
 `crop_boxes.csv` records exact bounds and physical width; `roi_overlay.png`
 includes optional Xenium nucleus contours matched by verified IDs.
 
+### Calibrated extraction with explicit center manifests
+
+For HEST, the encoder uses per-slide JSON MPP and checks dimensions against the WSI.
+A conflict with TIFF MPP is reported; invalid or contradictory HEST calibration requires
+an explicit verified override. The new pipeline records MPP, FOV and crop-center source
+in the checkpoint signature and HDF5. Never resume an old miscalibrated run into a new path.
+
+```bash
+export HEST_ROOT=/path/to/HEST
+# First render ROI/cell QC only (no model or CUDA initialization).
+QC_ONLY=1 bash scripts/run_breast_calibrated.sh
+# Inspect the QC images before starting extraction.
+bash scripts/run_breast_calibrated.sh
+# Same command resumes atomically saved chunks after interruption.
+# Once complete, or when a contiguous prefix is available:
+bash scripts/run_breast_calibrated_quick.sh
+```
+
+The default center is `cellvit_nucleus`: only validated one-to-one CellViT–Xenium
+matches retain reference IDs. Other modes: `CENTER=xenium_cell` (original reference
+coordinates), `CENTER=xenium_nucleus` (exact-ID nucleus centroids). Each uses a separate
+manifest and embedding directory. Matching is done before cropping, not by row number.
+These are reference-supervised experimental manifests, not all-nuclei H&E-only inference.
+
+Set `SLIDE_ID`, `FOV`, `DEVICE`, `BATCH_SIZE`, `NUM_WORKERS` and
+`PREFETCH_FACTOR` to configure the runner. At 224 pixels, FOV 56 µm corresponds
+to 0.25 µm/pixel, while 112 µm corresponds to 0.5 µm/pixel.
+Use `NUM_WORKERS=0` if shared memory is small or a worker fails; worker count/prefetch
+can change during resume, but batch size and checkpoint interval cannot. For a new batch
+size use a different output path. Worker processes open independent OpenSlide handles
+and preserve exact manifest order. Progress shows loader wait, inference/transfer and
+checkpoint-write fractions (not exclusive CPU/GPU utilization). QC is automatic before
+extraction; `SKIP_QC=1` is an explicit opt-out after inspection. Do not launch two writers
+to the same output, especially across machines with uncertain shared filesystem locking.
+
 ## 3. Train and evaluate classifiers
 
 All methods use the same `annotations.parquet` split file. Feature files are joined by the

@@ -1,4 +1,5 @@
 import json
+import warnings
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -22,6 +23,55 @@ def open_slide(path, mpp=None):
         slide.close()
         raise ValueError("Missing or invalid slide MPP; supply --mpp explicitly.")
     return slide, mx, my
+
+def resolve_slide_mpp(slide, slide_path, slide_id, hest_root=None, override=None):
+    """Calibrate level-0 pixels. HEST metadata takes precedence over TIFF tags."""
+    def positive(v):
+        try:
+            v = float(v)
+            return v if np.isfinite(v) and v > 0 else None
+        except (TypeError, ValueError):
+            return None
+    slide_path = Path(slide_path)
+    root = Path(hest_root) if hest_root else slide_path.parent.parent
+    meta_path = root / "metadata" / f"{slide_id}.json"
+    meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
+    if meta.get("id") is not None and str(meta["id"]) != str(slide_id):
+        raise ValueError(f"HEST metadata ID does not match {slide_id}: {meta_path}")
+    for key, axis in [("fullres_px_width", 0), ("fullres_px_height", 1)]:
+        if meta.get(key) is not None and int(meta[key]) != slide.dimensions[axis]:
+            raise ValueError(f"HEST metadata dimensions disagree with WSI: {key}")
+    embedded = positive(meta.get("pixel_size_um_embedded"))
+    estimated = positive(meta.get("pixel_size_um_estimated"))
+    if embedded and estimated and abs(embedded-estimated)/min(embedded,estimated) > 0.05:
+        if override is None:
+            raise ValueError(f"HEST MPP values disagree: {embedded} vs {estimated}. Verify and pass --mpp.")
+        warnings.warn(f"HEST MPP values disagree: {embedded} vs {estimated}; using explicit override.")
+    tx = positive(slide.properties.get("openslide.mpp-x"))
+    ty = positive(slide.properties.get("openslide.mpp-y"))
+    if override is not None:
+        value = positive(override)
+        if value is None:
+            raise ValueError("Invalid explicit MPP.")
+        mx = my = value
+        source = "explicit"
+        curated = embedded or estimated
+        if curated and abs(value-curated)/curated > 0.05:
+            warnings.warn(f"Explicit MPP {value} differs from HEST {curated}.")
+    elif embedded or estimated:
+        mx = my = embedded or estimated
+        key = "pixel_size_um_embedded" if embedded else "pixel_size_um_estimated"
+        source = f"{meta_path}:{key}"
+    elif hest_root or (root / "metadata").is_dir() or slide_path.parent.name == "wsis":
+        raise ValueError(f"No valid HEST calibration in {meta_path}; verify and pass --mpp.")
+    else:
+        if tx is None or ty is None:
+            raise ValueError("Missing TIFF MPP; pass a verified --mpp.")
+        mx, my, source = tx, ty, "openslide"
+        warnings.warn("No HEST metadata found; using OpenSlide MPP. Verify its physical scale.")
+    if any(t is not None and abs(t-m)/m > 0.05 for t,m in [(tx,mx),(ty,my)]):
+        warnings.warn(f"MPP mismatch: OpenSlide=({tx},{ty}), selected=({mx},{my}); source={source}.")
+    return float(mx), float(my), source
 
 def read_rgb(slide, x, y, w, h, level=0):
     rgba = slide.read_region((int(x), int(y)), level, (int(w), int(h))).convert("RGBA")

@@ -4,12 +4,15 @@ import hashlib
 import json
 import os
 import shutil
+import time
+import fcntl
+from argparse import Namespace
 
 import h5py
 import numpy as np
 from tqdm.auto import tqdm
 
-from .io import open_slide, crop_cell, load_cells
+from .io import open_slide, crop_cell, load_cells, resolve_slide_mpp
 
 
 def _sha256_strings(values):
@@ -92,7 +95,9 @@ def _run_signature(df, slide_path, slide, mx, my, a, checkpoint_every, precision
     coords = np.ascontiguousarray(df[["x", "y"]].to_numpy(dtype="<f8"))
     payload = {
         "schema_version": 1,
-        "pipeline_version": "resumable_npy_shards_v1",
+        "pipeline_version": "calibrated_centers_prefetch_v2",
+        "center_source": str(a.center_source),
+        "mpp_source": str(a.mpp_source),
         "encoder_checkpoint": checkpoint_info,
         "slide_path": str(slide_path),
         "slide_size_bytes": int(stat.st_size),
@@ -150,14 +155,55 @@ def _load_or_create_manifest(checkpoint_dir, signature_payload, signature):
     return manifest
 
 
-def run(a):
-    import torch
-    from trident.patch_encoder_models import encoder_factory
+class CellCropDataset:
+    """One lazily opened OpenSlide handle per spawned worker; no CUDA in workers."""
+    def __init__(self, slide_path, coords, mx, my, fov, transform):
+        self.slide_path = str(slide_path)
+        self.coords = coords
+        self.mx, self.my, self.fov = mx, my, fov
+        self.transform = transform
+        self.slide = None
 
+    def __len__(self):
+        return len(self.coords)
+
+    def __getitem__(self, idx):
+        if self.slide is None:
+            self.slide, _, _ = open_slide(self.slide_path, 1.)
+        x,y = self.coords[idx]
+        return idx, self.transform(crop_cell(self.slide,x,y,self.mx,self.my,self.fov))
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["slide"] = None
+        return state
+
+    def close(self):
+        if self.slide is not None:
+            self.slide.close()
+            self.slide = None
+
+
+def run(a):
+    # Serialize writers to the same output on filesystems supporting POSIX locks.
+    dest = Path(a.out).expanduser()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if a.qc_only:
+        return _run(a)
+    lock_path = dest.with_suffix(dest.suffix + ".lock")
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f"Another process is writing {dest}") from exc
+        return _run(a)
+
+
+def _run(a):
     df = load_cells(a.cells)
     if df.empty or df.slide_id.nunique() != 1:
         raise ValueError("Supply nonempty cells from exactly one slide.")
-    if a.batch_size < 1 or a.fov <= 0:
+    if a.batch_size < 1 or not np.isfinite(a.fov) or a.fov <= 0 or a.num_workers < 0 or a.prefetch_factor < 1:
         raise ValueError("Invalid batch size or field of view.")
 
     checkpoint_every = int(getattr(a, "checkpoint_every", 16))
@@ -172,13 +218,21 @@ def run(a):
 
     dest = Path(a.out).expanduser()
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
+    if dest.exists() and not a.qc_only:
         raise FileExistsError(
             f"Completed embedding already exists: {dest}. Choose another --out path or move the existing file."
         )
 
-    slide, mx, my = open_slide(slide_path, a.mpp)
+    slide, _, _ = open_slide(slide_path, 1.)
+    dataset = None
     try:
+        sid = str(df.slide_id.iloc[0])
+        mx,my,a.mpp_source = resolve_slide_mpp(slide,slide_path,sid,a.hest_root,a.mpp)
+        a.center_source = str(meta.get("center_source",meta.get("coordinate_source","reference_coordinates")))
+        if "center_source" in df and (df.center_source.nunique()!=1 or str(df.center_source.iloc[0])!=a.center_source):
+            raise ValueError("Cell center source disagrees with manifest metadata.")
+        print(f"[CALIBRATION] {sid} | MPP=({mx:.9f},{my:.9f}) | source={a.mpp_source}")
+        print(f"[CROP] center={a.center_source} | FOV={a.fov} um | native crop={round(a.fov/mx)}x{round(a.fov/my)} pixels")
         expected_mpp = [meta.get("mpp_x"), meta.get("mpp_y")]
         if all(v is not None for v in expected_mpp):
             if not np.allclose([mx, my], expected_mpp, rtol=1e-4, atol=1e-6):
@@ -199,6 +253,27 @@ def run(a):
                 "Verify that HEST coordinates are full-resolution H&E pixels."
             )
 
+        if not a.skip_qc:
+            from .crop_qc import run as run_qc
+            root = Path(a.hest_root) if a.hest_root else slide_path.parent.parent
+            xe = root/"xenium_seg"/f"{sid}_xenium_nucleus_seg.parquet"
+            cv = root/"cellvit_seg"/f"{sid}_cellvit_seg.parquet"
+            if not np.isclose(mx,my):
+                raise ValueError("Automatic ROI QC requires isotropic MPP. Verify scale before using --skip-qc.")
+            run_qc(Namespace(slide=str(slide_path),cells=a.cells,
+                   out=a.qc_out or str(dest.parent/(dest.stem+".crop_qc")),
+                   hest_root=a.hest_root,mpp=mx,fov=a.fov,embedding=None,
+                   xenium_seg=str(xe) if xe.is_file() and meta.get("cell_ids_are_xenium_reference_ids") else None,
+                   cellvit_seg=str(cv) if cv.is_file() and "cellvit_id" in df else None,
+                   n_rois=a.qc_n_rois,roi_um=a.qc_roi_um,cells_per_roi=a.qc_cells_per_roi,
+                   roi_center=None,seed=42))
+        if a.qc_only:
+            print("[QC ONLY] No encoder loaded and no embedding/checkpoint written.")
+            return
+
+        import torch
+        from torch.utils.data import DataLoader
+        from trident.patch_encoder_models import encoder_factory
         encoder = encoder_factory(a.encoder).eval().to(a.device)
         transform = encoder.eval_transforms
         precision = getattr(encoder, "precision", torch.float32)
@@ -263,6 +338,20 @@ def run(a):
             _atomic_write_json(manifest_path, manifest)
 
         slide_id = str(df.slide_id.iloc[0])
+        pending = [(start,end) for start,end in ranges
+                   if not (checkpoint_dir/_chunk_name(start,end)).exists()]
+        batches = [list(range(b,min(b+a.batch_size,end)))
+                   for start,end in pending for b in range(start,end,a.batch_size)]
+        dataset = CellCropDataset(slide_path,coords,mx,my,a.fov,transform)
+        pin = str(a.device).startswith("cuda") and not a.no_pin_memory
+        kwargs = dict(dataset=dataset,batch_sampler=batches,num_workers=a.num_workers,pin_memory=pin)
+        if a.num_workers:
+            kwargs.update(multiprocessing_context="spawn",prefetch_factor=a.prefetch_factor)
+        loader = DataLoader(**kwargs)
+        iterator = iter(loader) if batches else iter(())
+        data_wait = infer_time = save_time = 0.
+        newly_processed = 0
+        print(f"[LOADER] workers={a.num_workers}, batch={a.batch_size}, pin_memory={pin}, pending={n_cells-completed_cells:,}")
         with tqdm(
             total=n_cells,
             initial=completed_cells,
@@ -272,20 +361,19 @@ def run(a):
             dynamic_ncols=True,
         ) as pbar:
             with torch.inference_mode():
-                for start, end in ranges:
+                for start, end in pending:
                     shard_path = checkpoint_dir / _chunk_name(start, end)
-                    if shard_path.exists():
-                        # Already included in tqdm's initial completed-cell count.
-                        continue
-
                     pieces = []
                     for batch_start in range(start, end, a.batch_size):
                         batch_end = min(batch_start + a.batch_size, end)
-                        xy = coords[batch_start:batch_end]
-                        batch = torch.stack([
-                            transform(crop_cell(slide, x, y, mx, my, a.fov))
-                            for x, y in xy
-                        ]).to(a.device)
+                        t = time.perf_counter()
+                        batch_ids, batch = next(iterator)
+                        data_wait += time.perf_counter()-t
+                        expected = np.arange(batch_start,batch_end)
+                        if not np.array_equal(batch_ids.numpy(),expected):
+                            raise RuntimeError("DataLoader changed crop order; refusing checkpoint write.")
+                        t = time.perf_counter()
+                        batch = batch.to(a.device, non_blocking=pin)
 
                         use_amp = (
                             str(a.device).startswith("cuda")
@@ -301,12 +389,13 @@ def run(a):
                         if (
                             not isinstance(embedding, torch.Tensor)
                             or embedding.ndim != 2
-                            or embedding.shape[0] != len(xy)
+                            or embedding.shape[0] != batch_end-batch_start
                         ):
                             raise ValueError(
                                 "Expected one global vector per cell; check the TRIDENT encoder adapter."
                             )
                         embedding = embedding.float().cpu().numpy()
+                        infer_time += time.perf_counter()-t
                         if not np.isfinite(embedding).all():
                             raise ValueError("Non-finite embedding encountered.")
                         if feature_dim is None:
@@ -320,11 +409,19 @@ def run(a):
                             )
 
                         pieces.append(embedding)
-                        pbar.update(len(xy))
+                        pbar.update(batch_end-batch_start)
+                        newly_processed += batch_end-batch_start
 
                     shard_features = np.concatenate(pieces, axis=0)
+                    t = time.perf_counter()
                     _atomic_save_npy(shard_path, shard_features)
-                    pbar.set_postfix_str(f"checkpoint saved through cell {end:,}")
+                    save_time += time.perf_counter()-t
+                    total = max(data_wait+infer_time+save_time,1e-9)
+                    pbar.set_postfix_str(
+                        f"saved {end:,} | wait {data_wait/total:.0%} | infer+copy {infer_time/total:.0%} | save {save_time/total:.0%}"
+                    )
+        del iterator, loader
+        print(f"[TIMING] new={newly_processed:,}, loader_wait={data_wait:.2f}s, inference_transfer={infer_time:.2f}s, checkpoint_write={save_time:.2f}s")
 
         if feature_dim is None:
             raise RuntimeError("No embeddings were produced; no checkpoint shard contains features.")
@@ -343,6 +440,9 @@ def run(a):
                 mpp_x=mx,
                 mpp_y=my,
                 coordinate_source=str(meta.get("coordinate_source", "cells.parquet")),
+                center_source=a.center_source,
+                mpp_source=a.mpp_source,
+                run_signature=signature,
                 n_cells=n_cells,
                 feature_dim=int(feature_dim),
                 checkpoint_every=checkpoint_every,
@@ -383,4 +483,6 @@ def run(a):
         print(f"Embedding completed: {dest}")
         print(f"Embedding shape: ({n_cells}, {feature_dim})")
     finally:
+        if dataset is not None:
+            dataset.close()
         slide.close()

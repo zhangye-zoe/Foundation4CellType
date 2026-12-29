@@ -38,6 +38,17 @@ def main():
                        help="Number of inference batches per durable resume checkpoint.")
     embed.add_argument("--device", default="cuda:0")
     embed.add_argument("--allow-relocated-slide", action="store_true")
+    embed.add_argument("--hest-root", help="HEST root; auto-detected from wsis/ if omitted.")
+    embed.add_argument("--num-workers", type=int, default=4)
+    embed.add_argument("--prefetch-factor", type=int, default=2)
+    embed.add_argument("--no-pin-memory", action="store_true")
+    qc_group = embed.add_mutually_exclusive_group()
+    qc_group.add_argument("--qc-only", action="store_true", help="Save crop QC then exit without loading encoder.")
+    qc_group.add_argument("--skip-qc", action="store_true", help="Skip automatic pre-inference ROI QC.")
+    embed.add_argument("--qc-out")
+    embed.add_argument("--qc-n-rois", type=int, default=3)
+    embed.add_argument("--qc-roi-um", type=float, default=400.)
+    embed.add_argument("--qc-cells-per-roi", type=int, default=8)
 
     prepare = sub.add_parser(
         "prepare-reference",
