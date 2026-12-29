@@ -11,7 +11,7 @@ import pandas as pd
 ORGANS = ("breast", "colon", "lung")
 ALIASES = {
     "breast": {"breast", "mammary", "mammary gland", "breast tissue"},
-    "colon": {"colon", "colorectal", "large intestine", "large bowel", "rectum", "colon tissue", "colorectum"},
+    "colon": {"colon", "colorectal", "large intestine", "large bowel", "bowel", "rectum", "colon tissue", "colorectum"},
     "lung": {"lung", "lungs", "lung tissue", "pulmonary"},
 }
 
