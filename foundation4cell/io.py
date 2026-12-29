@@ -28,10 +28,21 @@ def read_rgb(slide, x, y, w, h, level=0):
     bg = Image.new("RGBA", rgba.size, "white")
     return Image.alpha_composite(bg, rgba).convert("RGB")
 
-def crop_cell(slide, x, y, mx, my, fov=56., size=224):
+def crop_bounds(x, y, mx, my, fov=56.):
+    """Exact level-0 crop bounds, right and bottom exclusive."""
     w, h = max(1, round(fov/mx)), max(1, round(fov/my))
     left, top = round(x-w/2), round(y-h/2)
-    return read_rgb(slide, left, top, w, h).resize((size,size), Image.Resampling.BILINEAR)
+    return left, top, left+w, top+h
+
+def crop_cell_raw(slide, x, y, mx, my, fov=56.):
+    left, top, right, bottom = crop_bounds(x, y, mx, my, fov)
+    return read_rgb(slide, left, top, right-left, bottom-top)
+
+def resize_cell(image, size=224):
+    return image.resize((size,size), Image.Resampling.BILINEAR)
+
+def crop_cell(slide, x, y, mx, my, fov=56., size=224):
+    return resize_cell(crop_cell_raw(slide, x, y, mx, my, fov), size)
 
 def cell_record(slide_id, idx, centroid, contour, backend, taxonomy=None,
                 native_type=None, native_label=None, native_score=None):

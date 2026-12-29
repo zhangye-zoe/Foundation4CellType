@@ -74,6 +74,32 @@ Use other encoder identifiers supported by the installed TRIDENT version (for ex
 `virchow2` or `conch`) and store each encoder in a separate output directory. Checkpoint access
 and upstream preprocessing remain governed by the corresponding original projects.
 
+### Crop coordinate QC before embedding
+
+Use the same crop geometry and resize implementation as the embedding pipeline.
+The QC command samples populated ROIs, saves raw and resized cell patches, exact
+level-0 crop bounds, high-resolution ROI overlays and a WSI ROI locator. It does
+not run the encoder or modify embeddings/checkpoints. For HEST, calibrated JSON
+MPP is preferred over TIFF MPP; use `--mpp` to override with a verified value.
+
+```bash
+python -m foundation4cell.crop_qc \
+  --slide "$HEST_ROOT/wsis/TENX191.tif" \
+  --cells outputs/breast/reference/reference_cells/TENX191/cells.parquet \
+  --hest-root "$HEST_ROOT" \
+  --embedding outputs/breast/embeddings/uni_v2/TENX191.h5 \
+  --xenium-seg "$HEST_ROOT/xenium_seg/TENX191_xenium_nucleus_seg.parquet" \
+  --out outputs/breast/crop_qc/TENX191
+```
+
+Omit `--embedding` to inspect cells before extraction. With it, QC samples only
+completed feature rows and reproduces historical crop settings in a separate
+folder if the recorded MPP/FOV differs from the calibrated settings. Optional
+`--roi-center X Y` (repeatable) uses manual H&E level-0 pixel centers;
+`--n-rois`, `--roi-um` and `--cells-per-roi` control automatic sampling.
+`crop_boxes.csv` records exact bounds and physical width; `roi_overlay.png`
+includes optional Xenium nucleus contours matched by verified IDs.
+
 ## 3. Train and evaluate classifiers
 
 All methods use the same `annotations.parquet` split file. Feature files are joined by the
