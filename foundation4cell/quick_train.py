@@ -785,8 +785,25 @@ def run(args):
 
     # Only cells with a complete feature, a one-to-one nucleus match and an
     # explicit reference annotation enter supervised training.
-    matched = feature_cells.merge(
-        pairs[["xenium_id", "cellvit_id", "cellvit_original", "cellvit_coarse", "match_iou", "match_distance_um"]],
+    pair_fields = ["xenium_id", "cellvit_id", "cellvit_original", "cellvit_coarse", "match_iou", "match_distance_um"]
+    # CellViT-centered manifests already contain pair metadata. Verify the fresh
+    # match is identical before dropping duplicate columns for the label join.
+    if "center_source" in cells and cells.center_source.eq("cellvit_nucleus").all():
+        required = {"cellvit_id", "x", "y"}
+        if not required.issubset(cells.columns):
+            raise ValueError("CellViT center manifest lacks nucleus identity/coordinates.")
+        check = cells[["cell_id","cellvit_id","x","y"]].merge(
+            pairs[["xenium_id","cellvit_id","x","y"]],
+            left_on="cell_id",right_on="xenium_id",how="left",validate="one_to_one",
+            suffixes=("_manifest","_pair"))
+        if (check.cellvit_id_pair.isna().any()
+            or not np.array_equal(check.cellvit_id_manifest.to_numpy(),check.cellvit_id_pair.to_numpy())
+            or not np.allclose(check[["x_manifest","y_manifest"]].to_numpy(float),
+                              check[["x_pair","y_pair"]].to_numpy(float),rtol=0,atol=1e-8)):
+            raise ValueError("CellViT center manifest disagrees with current nucleus matching; do not transfer labels.")
+    clean_features = feature_cells.drop(columns=[c for c in pair_fields if c in feature_cells])
+    matched = clean_features.merge(
+        pairs[pair_fields],
         left_on="cell_id", right_on="xenium_id", how="inner", validate="one_to_one",
     )
     matched = matched.merge(labels, on=["slide_id", "cell_id"], how="inner", validate="one_to_one", suffixes=("", "_label"))
